@@ -692,6 +692,67 @@ class EditorTest(unittest.TestCase):
             self.assertEqual(self.app.canvasRight, 1000)
         self.run_script(script)
 
+    def test_playing_through_the_truth_table(self):
+        def script():
+            yield from self.and_circuit()
+            yield from click(*self.button('TRUTHTABLE'))
+            yield from frames(30)
+            panel = self.app.truthPanel
+            self.assertEqual(panel.highlight, 0)
+            yield from click(*panel.playRect.center)
+            self.assertTrue(panel.playing)
+            seen = []
+            for _ in range(5):              # a row a second, round to the start again
+                yield from frames(60)
+                seen.append((panel.highlight, self.light()))
+            # each row's light matches the table, live
+            self.assertEqual(seen, [(1, False), (2, False), (3, True), (0, False), (1, False)])
+            yield from click(*panel.playRect.center)    # pause
+            self.assertFalse(panel.playing)
+            yield from frames(120)
+            self.assertEqual(panel.highlight, 1)
+            # clicking a row sets the switches to it
+            yield from click(*panel.RowRect(3).center)
+            yield from frames(5)
+            self.assertEqual(panel.highlight, 3)
+            self.assertEqual([s.on for s in self.app.circuit.switches], [True, True])
+            self.assertIs(self.light(), True)
+            self.assertEqual(self.app.cursor, 'HAND')
+            # playing stops when the table goes away
+            yield from click(*panel.playRect.center)
+            yield from click(600, 300, 3)               # delete the light
+            yield from frames(30)
+            self.assertFalse(panel.playing)
+        self.run_script(script)
+
+    def test_truth_table_playing_speed(self):
+        def script():
+            yield from self.and_circuit()
+            yield from click(*self.button('TRUTHTABLE'))
+            yield from frames(30)
+            panel = self.app.truthPanel
+            yield from click(*panel.fasterRect.center)
+            yield from click(*panel.fasterRect.center)
+            self.assertEqual(panel.SpeedText(), '4x')
+            yield from click(*panel.playRect.center)
+            yield from frames(16)                       # a quarter second a row
+            self.assertEqual(panel.highlight, 1)
+            yield from frames(15)
+            self.assertEqual(panel.highlight, 2)
+            # slowing down while playing: the row showing now gets the new length
+            yield wheel(*panel.speedRect.center, -1)
+            yield wheel(*panel.speedRect.center, -1)
+            self.assertEqual(panel.SpeedText(), '1x')
+            yield from frames(50)
+            self.assertEqual(panel.highlight, 2)
+            yield from frames(20)
+            self.assertEqual(panel.highlight, 3)
+            for _ in range(5):
+                yield from click(*panel.slowerRect.center)
+            self.assertEqual(panel.SpeedText(), '0.25x')
+            self.assertIn('slowest', self.app.status)
+        self.run_script(script)
+
     def test_timing_panel(self):
         def script():
             yield from self.and_circuit()
@@ -746,8 +807,11 @@ class EditorTest(unittest.TestCase):
             yield move(200, 250)
             self.assertEqual(self.app.cursor, 'HAND')        # a switch: click it
             yield move(400, 400)
-            self.assertEqual(self.app.cursor, 'SIZEALL')     # a gate: drag it
+            self.assertEqual(self.app.cursor, 'ARROW')       # a gate: nothing until it moves
             yield press(400, 400)
+            self.assertEqual(self.app.cursor, 'ARROW')       # pressed, not moved yet
+            yield move(402, 400, buttons=(1, 0, 0))
+            self.assertEqual(self.app.cursor, 'ARROW')       # a nudge isn't a drag
             yield move(450, 400, buttons=(1, 0, 0))
             self.assertEqual(self.app.cursor, 'SIZEALL')
             yield move(20, 400, buttons=(1, 0, 0))           # over the sidebar
@@ -766,8 +830,18 @@ class EditorTest(unittest.TestCase):
             self.assertEqual(self.app.cursor, 'NO')          # the light already has its wire
             yield from click(700, 500, 3)
             yield press(700, 500, 2)
+            self.assertEqual(self.app.cursor, 'ARROW')       # middle button down, not moved
+            yield move(690, 500, buttons=(0, 1, 0), rel=(-10, 0))
             self.assertEqual(self.app.cursor, 'SIZEALL')     # panning
-            yield release(700, 500, 2)
+            yield release(690, 500, 2)
+            # pressing a sidebar part button puts the new part under the
+            # pointer, in the sidebar: no "delete" feedback until it moves
+            yield press(*self.button('SWITCH'))
+            self.assertEqual(self.app.cursor, 'HAND')
+            self.assertFalse(self.app.DropDeletes())
+            yield move(300, 500, buttons=(1, 0, 0))
+            self.assertEqual(self.app.cursor, 'SIZEALL')
+            yield release(300, 500)
         self.run_script(script)
 
     def test_opening_fits_the_circuit_and_zoom_keeps_the_pointer_still(self):

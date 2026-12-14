@@ -13,7 +13,7 @@ import pygame
 from circuit import (Circuit, Gate, Switch, Light, Clock, Node, Wire, MakePart, PinOffset, GATE_TYPES, PART_SIZES,
                      MAX_GATE_INPUTS, ToSaveData, FromSaveData)
 from simulator import Simulator
-from logic import X, FindLoop
+from logic import X, FindLoop, SwitchValues
 from panels import ASSETS, TruthTablePanel, TimingPanel, TruthTableJob
 import saveload
 
@@ -55,6 +55,7 @@ CLICK_DISTANCE = 10
 STATUS_SECONDS = 5
 HISTORY_LIMIT = 200
 PAN_STEP = 40
+DRAG_START_DISTANCE = 4   # pixels the mouse moves before a press counts as dragging
 WHEEL_PAN = 40
 # a wheel turn soon after another keeps doing the same thing (so panning
 # with the wheel doesn't start changing a gate that passes under the pointer)
@@ -72,6 +73,8 @@ BAD_TARGET = 220, 0, 0               # wiring: a click here can't connect
 DELETE_RED = 220, 0, 0
 # wait this long after the last edit before working out the truth table again
 TRUTH_TABLE_DELAY = 0.25
+PLAY_SECONDS = 1.0         # how long each row shows when playing through the truth table
+MAX_PLAY_CATCH_UP = 2.0
 
 WIRING_HELP = 'Wiring: click an output, then an input. Double-click to bend. Right-click to stop.'
 # (not every pygame build has every key name, so look them up)
@@ -228,6 +231,9 @@ class Editor:
         self.press = None             # (screen position, ('button', name) / ('item', item) / None)
         self.panelDrag = None         # panel whose scroll bar is being dragged
         self.panning = False
+        self.panMoved = False         # the pan pointer waits until the mouse moves
+        self.dragStart = (0, 0)
+        self.dragMoved = False
         self.erasing = False
         self.lastClick = (-math.inf, (0, 0))
         self.mouse = (0, 0)
@@ -250,6 +256,7 @@ class Editor:
         self.lastDraw = 0
         self.lastChanges = None
         self.lastSizeCheck = 0
+        self.playNext = 0             # when playing the truth table: when the next row starts
         self.Layout()
 
     @staticmethod
@@ -477,6 +484,7 @@ class Editor:
             self.HandleEvent(event)
         if not self.running:
             return
+        self.StepPlayback()
         self.sim.RunUntil(self.now())
         if WEB:
             self.CheckPickedFile()
@@ -520,6 +528,7 @@ class Editor:
                 self.LeftDown(event.pos)
             elif event.button == 2:
                 self.panning = True
+                self.panMoved = False
             elif event.button == 3:
                 self.RightDown(event.pos)
         elif event.type == pygame.MOUSEMOTION:
@@ -575,6 +584,10 @@ class Editor:
         if shift and not right:
             up, right = 0, -up
         panel = self.PanelAt(self.mouse)
+        if panel is self.truthPanel and panel.SpeedArea().collidepoint(self.mouse):
+            if up:
+                self.SetPlaySpeed(1 if up > 0 else -1)
+            return
         if panel:
             panel.Wheel(down=-up, across=right)
             return
@@ -622,8 +635,17 @@ class Editor:
         self.press = (pos, None)
         panel = self.PanelAt(pos)
         if panel:
-            if panel.Click(pos) == 'close':
+            clicked = panel.Click(pos)
+            if clicked == 'close':
                 self.ClosePanel(panel)
+            elif clicked == 'play':
+                self.TogglePlay()
+            elif clicked in ('slower', 'faster'):
+                self.SetPlaySpeed(1 if clicked == 'faster' else -1)
+            elif isinstance(clicked, tuple) and clicked[0] == 'row':
+                self.SetRow(clicked[1])
+                if self.truthPanel.playing:   # carry on playing from there
+                    self.playNext = self.now() + self.RowSeconds()
             elif panel.dragging:
                 self.panelDrag = panel
             return
@@ -683,13 +705,19 @@ class Editor:
         if self.drag:
             item, offset = self.drag
             item.rect.topleft = Subtract(self.ToCanvas(pos), offset)
+            if Distance(pos, self.dragStart) >= DRAG_START_DISTANCE:
+                self.dragMoved = True
         if self.panning:
             self.Pan(*rel)
+            if rel != (0, 0):
+                self.panMoved = True
         if self.erasing and buttons[2]:
             self.EraseAt(pos)
 
     def StartDrag(self, item, pos):
         self.drag = (item, Subtract(self.ToCanvas(pos), item.rect.topleft))
+        self.dragStart = pos
+        self.dragMoved = False   # the drag pointer and feedback wait until the mouse moves
 
     # ---------- editing ----------
 
@@ -855,13 +883,14 @@ class Editor:
         return None
 
     def DropDeletes(self):
-        """While dragging: letting go here would delete what is dragged."""
-        return bool(self.drag) and self.InToolbar(self.ToScreen(self.drag[0].rect.center))
+        """While dragging (once it has moved): letting go here would delete what is dragged."""
+        return bool(self.drag) and self.dragMoved and self.InToolbar(self.ToScreen(self.drag[0].rect.center))
 
     def CursorName(self):
-        if self.panning:
+        # the move pointer only once something is actually moving
+        if self.panning and self.panMoved:
             return 'SIZEALL'
-        if self.drag:
+        if self.drag and self.dragMoved:
             return 'NO' if self.DropDeletes() else 'SIZEALL'
         if self.panelDrag:
             return 'HAND'
@@ -876,8 +905,8 @@ class Editor:
             if target is None:
                 return 'CROSSHAIR'
             return 'HAND' if target[0] else 'NO'
-        if kind == 'item':
-            return 'HAND' if isinstance(hover[1], Switch) else 'SIZEALL'
+        if kind == 'item' and isinstance(hover[1], Switch):
+            return 'HAND'   # click to flip it
         return 'ARROW'
 
     def UpdateCursor(self):
@@ -1018,10 +1047,73 @@ class Editor:
         panel.open = False
         if panel is self.timingPanel:
             self.sim.StopRecording()
-        elif self.truthJob:
-            self.truthJob[0].Cancel()
-            self.truthJob = None
+        else:
+            panel.playing = False
+            if self.truthJob:
+                self.truthJob[0].Cancel()
+                self.truthJob = None
         self.Layout()
+
+    # ---------- playing through the truth table ----------
+
+    def TogglePlay(self):
+        panel = self.truthPanel
+        panel.playing = not panel.playing and panel.message is None
+        if panel.playing:
+            # the row the switches are on now shows first, then the next...
+            self.playNext = self.now() + self.RowSeconds()
+            self.SetStatus('Playing through the truth table, %s' % self.RowsPerSecondText(), 3)
+
+    def RowSeconds(self):
+        return PLAY_SECONDS / self.truthPanel.speed
+
+    def RowsPerSecondText(self, speed=None):
+        rows = PLAY_SECONDS * (speed or self.truthPanel.speed)
+        return '%g row%s a second' % (rows, '' if rows == 1 else 's')
+
+    def SetPlaySpeed(self, step):
+        panel = self.truthPanel
+        rowStarted = self.playNext - self.RowSeconds()
+        if not panel.ChangeSpeed(step):
+            self.SetStatus('That is the %s speed' % ('fastest' if step > 0 else 'slowest'), 2)
+            return
+        if panel.playing:
+            # the row showing now gets the new length, from when it started
+            self.playNext = max(rowStarted + self.RowSeconds(), self.now())
+        self.SetStatus('Playing speed %s: %s' % (panel.SpeedText(), self.RowsPerSecondText()), 2)
+
+    def SetRow(self, row, time=None):
+        """Set the switches to a row of the truth table (the first switch is
+        the row number's most significant bit)."""
+        switches = self.circuit.switches
+        when = max(self.now() if time is None else time, self.sim.now)
+        for switch, on in zip(switches, SwitchValues(row, len(switches))):
+            if switch.on != on:
+                self.sim.SetSwitch(switch, on, when)
+        self.dirty = True
+
+    def StepPlayback(self):
+        """While playing, move to the next row each PLAY_SECONDS, at exactly
+        that moment of simulated time (so it doesn't depend on the frame rate)."""
+        panel = self.truthPanel
+        if not panel.playing:
+            return
+        if not panel.open or panel.message is not None or not panel.outputs:
+            panel.playing = False
+            return
+        now = self.now()
+        if now - self.playNext > MAX_PLAY_CATCH_UP:   # the computer stalled: don't race through rows
+            self.playNext = now
+        while self.playNext <= now:
+            row = self.CurrentRow()
+            self.SetRow((row + 1) % len(panel.outputs), self.playNext)
+            self.playNext += self.RowSeconds()
+
+    def CurrentRow(self):
+        row = 0
+        for switch in self.circuit.switches:
+            row = row * 2 + int(switch.on)
+        return row
 
     def Pool(self):
         """Processes for big truth tables, one per CPU core (desktop only).
@@ -1087,9 +1179,7 @@ class Editor:
         if panel.message is not None or panel.switchLabels != [switch.label for switch in switches]:
             panel.highlight = None
             return
-        row = 0
-        for switch in switches:
-            row = row * 2 + int(switch.on)
+        row = self.CurrentRow()
         if row != panel.highlight:
             panel.highlight = row
             panel.ScrollToHighlight()
@@ -1138,8 +1228,24 @@ class Editor:
     def WireColor(self, value):
         return UNKNOWN if value is X else RED if value else LIGHT_RED
 
+    def PanelHint(self, panel):
+        for name, rect in panel.Buttons().items():
+            if rect.collidepoint(self.mouse):
+                if name == 'play':
+                    return 'Pause' if panel.playing else 'Play through every row, %s' % self.RowsPerSecondText()
+                if name in ('slower', 'faster'):
+                    return '%s (or scroll here). Now %s' % (name.capitalize(), self.RowsPerSecondText())
+                if name == 'pause':
+                    return 'Carry on' if panel.paused else 'Pause the diagram (recording carries on)'
+                return {'clear': 'Clear the diagram', 'close': 'Close'}.get(name, '')
+        if panel is self.truthPanel and panel.SpeedArea().collidepoint(self.mouse):
+            return 'Playing speed: %s. Scroll here, or use - and +, to change it.' % self.RowsPerSecondText()
+        if panel is self.truthPanel and panel.RowAt(self.mouse) is not None:
+            return 'Click a row to set the switches to it'
+        return ''
+
     def HoverHint(self, hover):
-        if self.drag:
+        if self.drag and self.dragMoved:
             return 'Let go here to delete it' if self.DropDeletes() else ''
         if not hover:
             return ''
@@ -1152,6 +1258,8 @@ class Editor:
             return ''
         if kind == 'wire':
             return 'Right-click to delete this wire'
+        if kind == 'panel':
+            return self.PanelHint(thing)
         if kind != 'item':
             return ''
         if isinstance(thing, Clock):
@@ -1203,7 +1311,8 @@ class Editor:
     def Draw(self):
         screen, sim = self.screen, self.sim
         screen.fill(WHITE)
-        hover = None if self.drag or self.panning else self.Hover()
+        moving = (self.drag and self.dragMoved) or (self.panning and self.panMoved)
+        hover = None if moving else self.Hover()
         hovered = hover[1] if hover else None
         target = self.WireTarget(self.mouse) if self.wireMode else None
         dragged = self.drag[0] if self.drag else None

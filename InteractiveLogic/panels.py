@@ -15,7 +15,10 @@ GREY = 150, 150, 150
 TITLE_BACKGROUND = 225, 225, 225
 BUTTON_HOVER = 200, 200, 200
 STRIPE = 222, 222, 222
-HIGHLIGHT = 255, 230, 120
+HIGHLIGHT = 255, 230, 120     # the row the switches are set to
+PLAYING = 255, 200, 60        # the same while playing through the rows
+ROW_HOVER = 205, 205, 205
+PLAY_SPEEDS = [0.25, 0.5, 1, 2, 4, 8]   # rows a second when playing through a truth table
 TRACK = 220, 220, 220
 THUMB = 150, 150, 150
 THUMB_HOVER = 95, 95, 95
@@ -23,6 +26,10 @@ TITLE_HEIGHT = 32
 SCROLLBAR_WIDTH = 14
 WHEEL_STEP = 40
 
+
+def Icon(name):
+    """A small button picture for a panel's title bar."""
+    return pygame.transform.smoothscale(pygame.image.load(os.path.join(ASSETS, name + '.png')), (24, 23))
 
 def Wrap(font, text, width):
     """Split text into lines that fit in `width` pixels (at word breaks)."""
@@ -53,6 +60,7 @@ class Panel:
         self.scroll = 0         # how far down
         self.scrollX = 0        # how far across
         self.dragging = None    # (axis, grab offset) while a scroll bar is dragged
+        self.mouse = (-1, -1)   # where the pointer was at the last draw
 
     @property
     def body(self):
@@ -179,6 +187,7 @@ class Panel:
     # ---------- drawing ----------
 
     def Draw(self, screen, mouse=(-1, -1)):
+        self.mouse = mouse
         self.ScrollTo(self.scroll, self.scrollX)
         screen.fill(WHITE, self.rect)
         titleBar = pygame.Rect(self.rect.left, self.rect.top, self.rect.width, TITLE_HEIGHT)
@@ -288,11 +297,107 @@ class TruthTablePanel(Panel):
         self.lightLabels = []
         self.outputs = []
         self.highlight = None    # the row the switches are set to now
+        self.playing = False     # stepping the switches through the rows
+        self.speedIndex = PLAY_SPEEDS.index(1)
         self.digits = {text: self.font.render(text, True, BLACK) for text in '01X'}
+        self.icons = {name: Icon(name) for name in ('PLAY', 'PAUSE')}
+        self.speedFont = pygame.font.Font(os.path.join(ASSETS, 'freesansbold.ttf'), 14)
 
     def SetMessage(self, text):
         self.message = text
         self.outputs = []
+        self.playing = False
+
+    # ---------- playing through the rows ----------
+
+    @property
+    def speed(self):
+        """How fast playing goes: 1 is a row a second."""
+        return PLAY_SPEEDS[self.speedIndex]
+
+    def SpeedText(self):
+        return '%gx' % self.speed
+
+    def ChangeSpeed(self, step):
+        """Faster (step 1) or slower (-1). Returns False at the end of the range."""
+        index = min(max(self.speedIndex + step, 0), len(PLAY_SPEEDS) - 1)
+        changed = index != self.speedIndex
+        self.speedIndex = index
+        return changed
+
+    @property
+    def playRect(self):
+        return pygame.Rect(self.closeRect.left - 34, self.rect.top + 2, 28, 28)
+
+    @property
+    def fasterRect(self):
+        return pygame.Rect(self.playRect.left - 28, self.rect.top + 4, 24, 24)
+
+    @property
+    def speedRect(self):
+        """Where the speed is shown, between slower and faster."""
+        return pygame.Rect(self.fasterRect.left - 44, self.rect.top, 44, TITLE_HEIGHT)
+
+    @property
+    def slowerRect(self):
+        return pygame.Rect(self.speedRect.left - 24, self.rect.top + 4, 24, 24)
+
+    def SpeedArea(self):
+        """The speed controls, where the wheel changes the speed."""
+        if self.message is not None:
+            return pygame.Rect(0, 0, 0, 0)
+        return self.slowerRect.union(self.fasterRect)
+
+    def Buttons(self):
+        if self.message is not None:
+            return {'close': self.closeRect}
+        return {'slower': self.slowerRect, 'faster': self.fasterRect, 'play': self.playRect, 'close': self.closeRect}
+
+    def DrawButton(self, screen, name, rect):
+        if name == 'play':
+            icon = self.icons['PAUSE' if self.playing else 'PLAY']
+            screen.blit(icon, icon.get_rect(center=rect.center))
+        elif name in ('slower', 'faster'):
+            atEnd = self.speedIndex == (0 if name == 'slower' else len(PLAY_SPEEDS) - 1)
+            color = GREY if atEnd else BLACK
+            pygame.draw.line(screen, color, (rect.centerx - 6, rect.centery), (rect.centerx + 5, rect.centery), 3)
+            if name == 'faster':
+                pygame.draw.line(screen, color, (rect.centerx, rect.centery - 6), (rect.centerx, rect.centery + 5), 3)
+        else:
+            super().DrawButton(screen, name, rect)
+
+    def Draw(self, screen, mouse=(-1, -1)):
+        super().Draw(screen, mouse)
+        if self.message is None:
+            text = self.speedFont.render(self.SpeedText(), True, BLACK)
+            screen.blit(text, text.get_rect(center=self.speedRect.center))
+
+    def RowAt(self, pos):
+        """The row of the table at a window position, or None."""
+        if self.message is not None:
+            return None
+        view = self.View()[0]
+        if not view.collidepoint(pos) or pos[1] < view.top + self.HEADER_HEIGHT:
+            return None
+        row = int((pos[1] - view.top - self.HEADER_HEIGHT + self.scroll) // self.ROW_HEIGHT)
+        return row if 0 <= row < len(self.outputs) else None
+
+    def RowRect(self, row):
+        """Where a row is in the window (it may be scrolled out of view)."""
+        view = self.View()[0]
+        y = view.top + self.HEADER_HEIGHT + row * self.ROW_HEIGHT - int(self.scroll)
+        return pygame.Rect(view.left, y, view.width, self.ROW_HEIGHT)
+
+    def Click(self, pos):
+        """A button's name, ('row', n) for a row, or None."""
+        name = super().Click(pos)
+        if name or self.dragging:
+            return name
+        row = self.RowAt(pos)
+        return ('row', row) if row is not None else None
+
+    def IsClickable(self, pos):
+        return super().IsClickable(pos) or self.RowAt(pos) is not None
 
     def SetTable(self, switchLabels, lightLabels, rows):
         self.message = None
@@ -330,10 +435,13 @@ class TruthTablePanel(Panel):
         switchCount = len(self.switchLabels)
         first = int(self.scroll // self.ROW_HEIGHT)
         last = min(len(self.outputs), first + view.height // self.ROW_HEIGHT + 2)
+        hovered = self.RowAt(self.mouse) if not self.dragging else None
         for row in range(first, last):
             y = view.top + self.HEADER_HEIGHT + row * self.ROW_HEIGHT - int(self.scroll)
             if row == self.highlight:
-                screen.fill(HIGHLIGHT, (view.left, y, view.width, self.ROW_HEIGHT))
+                screen.fill(PLAYING if self.playing else HIGHLIGHT, (view.left, y, view.width, self.ROW_HEIGHT))
+            elif row == hovered:
+                screen.fill(ROW_HOVER, (view.left, y, view.width, self.ROW_HEIGHT))
             elif row % 2 == 0:
                 screen.fill(STRIPE, (view.left, y, view.width, self.ROW_HEIGHT))
             values = (format(row, '0%db' % switchCount) if switchCount else '') + self.outputs[row]
@@ -373,8 +481,6 @@ class TimingPanel(Panel):
 
     def __init__(self):
         super().__init__()
-        def Icon(name):
-            return pygame.transform.smoothscale(pygame.image.load(os.path.join(ASSETS, name + '.png')), (24, 23))
         self.icons = {name: Icon(name) for name in ('PLAY', 'PAUSE', 'CLEAR')}
         self.labelImages = {}
         self.Clear()

@@ -46,11 +46,12 @@ In the browser, Save downloads `circuit.logic`, Load opens the browser's file pi
 - **Number of gate inputs:** scroll over a gate, or point at it and press + / −, for 2, 3 or 4 inputs. Each input takes one wire. Inputs can only be taken away while they have no wire.
 - **Clock speed:** scroll over a clock, or point at it and press + / −: 0.1 to 10 Hz, shown next to its name.
 - **Truth table and timing diagram:** the two buttons at the bottom of the sidebar open them in a panel on the right (both can be open at once). The truth table follows your edits and highlights the row the switches are set to now. Close a panel with its ×, or the same button. A table too wide for its panel scrolls sideways (Shift+scroll, or its scroll bar).
+- **Play through the truth table:** the ▶ button in the truth table's title bar sets the switches to each row in turn, looping at the end. The − and + beside it (or scrolling over them) set the speed, from 0.25x to 8x; 1x is a row a second. The circuit runs live, so you can watch every case light up (and the timing diagram records it). Click any row to set the switches to just that row.
 - **Delete:** right-click a part, wire or bend point (hold and sweep to delete several).
 - **Undo / Redo:** the sidebar buttons, Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z. Flipping switches isn't undone.
 - **Move around the canvas:** scroll on empty canvas (Shift+scroll goes sideways), drag with the middle mouse button, or use the arrow keys.
 - **Zoom:** Ctrl+scroll, or Ctrl + / Ctrl −; Ctrl+0 is full size. Home fits the whole circuit in view, and so does opening one (it fits again if the window changes size, until you move or edit something).
-- **Pointer:** a hand where a click does something, a four-way arrow over parts you can move, a crosshair while wiring. While wiring, an input or output under the pointer gets a green ring if a click there connects, or a red ring (and a no-entry pointer) if it can't. A part dragged where letting go deletes it is outlined in red.
+- **Pointer:** a hand where a click does something, a four-way arrow once you are dragging a part or panning, a crosshair while wiring. While wiring, an input or output under the pointer gets a green ring if a click there connects, or a red ring (and a no-entry pointer) if it can't. A part dragged where letting go deletes it is outlined in red.
 - **Save / Load:** the sidebar buttons, or Ctrl+S / Ctrl+O.
 
 ### How circuits behave
