@@ -1,22 +1,9 @@
 """Saving and loading circuits (.logic files)."""
+import io
 import pickle
-import tkinter
-from tkinter import filedialog
 from circuit import ToSaveData, FromSaveData
 
 FILE_TYPES = [('Interactive Logic circuit', '*.logic'), ('All files', '*.*')]
-
-def AskFilename(save):
-    """Ask for a file name with a Tk dialog, then tear Tk down again."""
-    root = tkinter.Tk()
-    root.withdraw()
-    root.attributes('-topmost', True)
-    try:
-        if save:
-            return filedialog.asksaveasfilename(parent=root, defaultextension='.logic', filetypes=FILE_TYPES)
-        return filedialog.askopenfilename(parent=root, defaultextension='.logic', filetypes=FILE_TYPES)
-    finally:
-        root.destroy()
 
 # Save files are pickles. A pickle can run code when it is loaded, so only the
 # few types a circuit actually contains are allowed: a shared .logic file
@@ -34,15 +21,37 @@ class CircuitUnpickler(pickle.Unpickler):
             return super().find_class(module, name)
         raise pickle.UnpicklingError("Not a circuit file (contains %s.%s)" % (module, name))
 
+def CircuitToBytes(circuit):
+    # protocol 2 keeps files loadable by the original Python 2 version
+    return pickle.dumps(ToSaveData(circuit), protocol=2)
+
+def BytesToCircuit(data):
+    # latin1 lets Python 3 read files saved by the Python 2 version
+    return FromSaveData(CircuitUnpickler(io.BytesIO(data), encoding='latin1').load())
+
 def WriteCircuit(circuit, filename):
     with open(filename, 'wb') as f:
-        # protocol 2 keeps files loadable by the original Python 2 version
-        pickle.dump(ToSaveData(circuit), f, protocol=2)
+        f.write(CircuitToBytes(circuit))
 
 def ReadCircuit(filename):
     with open(filename, 'rb') as f:
-        # latin1 lets Python 3 read files saved by the Python 2 version
-        return FromSaveData(CircuitUnpickler(f, encoding='latin1').load())
+        return BytesToCircuit(f.read())
+
+# ---------- desktop file dialogs ----------
+
+def AskFilename(save):
+    """Ask for a file name with a Tk dialog, then tear Tk down again."""
+    import tkinter
+    from tkinter import filedialog
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes('-topmost', True)
+    try:
+        if save:
+            return filedialog.asksaveasfilename(parent=root, defaultextension='.logic', filetypes=FILE_TYPES)
+        return filedialog.askopenfilename(parent=root, defaultextension='.logic', filetypes=FILE_TYPES)
+    finally:
+        root.destroy()
 
 def SaveCircuit(circuit):
     """Ask where to save. Returns the file name, or None if cancelled."""

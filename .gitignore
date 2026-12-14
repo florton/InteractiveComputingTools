@@ -51,3 +51,6 @@ InteractiveLogic/gatePics/SWITCHBUTTON.psd
 # Python virtual environment
 .venv/
 __pycache__/
+
+# pygbag build output
+InteractiveLogic/build/

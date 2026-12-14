@@ -6,6 +6,8 @@ GATE_TYPES = ['AND', 'OR', 'NOT', 'NOR', 'NAND', 'XOR', 'XNOR']
 PART_SIZES = {'GATE': (100, 50), 'SWITCH': (25, 26), 'LIGHT': (24, 24), 'CLOCK': (48, 25), 'NODE': (19, 19)}
 DEFAULT_HALF_PERIOD = 1.0
 MAX_GATE_INPUTS = 4
+# Clock speeds to choose from, in cycles per second
+CLOCK_SPEEDS = [0.1, 0.2, 0.5, 1, 2, 5, 10]
 
 
 class Part:
@@ -47,9 +49,8 @@ class Part:
 
 
 class Gate(Part):
-    """Gates start with two inputs (NOT has one). Wiring into an input that is
-    already used adds another input, up to MAX_GATE_INPUTS, like real 3- and
-    4-input gates."""
+    """Gates have 2 to MAX_GATE_INPUTS inputs, chosen by the user, like real
+    2-, 3- and 4-input gates (NOT has one). Each input takes one wire."""
     labelPrefix = 'G'
 
     def __init__(self, kind, id, rect):
@@ -112,6 +113,21 @@ class Clock(Part):
         super().__init__(id, rect)
         # seconds between flips, so a full cycle takes twice this
         self.halfPeriod = halfPeriod
+
+    @property
+    def frequency(self):
+        """Cycles per second."""
+        return 1 / (2 * self.halfPeriod)
+
+    def SpeedText(self):
+        hz = self.frequency
+        return '%g Hz' % round(hz, 2)
+
+    def NextSpeed(self, step):
+        """The half period one preset faster (step > 0) or slower (step < 0)."""
+        nearest = min(range(len(CLOCK_SPEEDS)), key=lambda i: abs(CLOCK_SPEEDS[i] - self.frequency))
+        index = min(max(nearest + step, 0), len(CLOCK_SPEEDS) - 1)
+        return 1 / (2 * CLOCK_SPEEDS[index])
 
     def OutputPos(self):
         return self.rect.midright
@@ -256,43 +272,37 @@ class Circuit:
 
     def ClaimInput(self, part, pin):
         """The pin a new wire into `pin` should use: that pin if it is free,
-        else the nearest free one, else (for a gate) a new input next to it,
-        if it can grow. Otherwise the wires share the pin, which is a short
-        circuit when they disagree."""
-        if not self.WiresInto(part, pin):
-            return pin
+        else the nearest free one, else None (every input has a wire)."""
         free = [other for other in range(part.inputCount) if not self.WiresInto(part, other)]
-        if free:
-            return min(free, key=lambda other: abs(other - pin))
-        if isinstance(part, Gate) and part.inputCount < part.maxInputs:
-            self.InsertInput(part, pin + 1)
-            return pin + 1
-        return pin
+        if not free:
+            return None
+        return min(free, key=lambda other: abs(other - pin))
 
-    def InsertInput(self, gate, pin):
-        for wire in self.wires:
-            if wire.sink is gate and wire.pin >= pin:
-                wire.pin += 1
-        gate.inputCount += 1
-        self.version += 1
-
-    def DropEmptyInputs(self, gate):
-        """Take away inputs a gate grew that no longer have wires."""
-        while gate.inputCount > gate.baseInputs:
+    def SetInputCount(self, gate, count):
+        """Give a gate `count` inputs. Adding puts a new input at the bottom;
+        taking away removes an input with no wire. Returns False if it
+        can't (out of range, or every input has a wire)."""
+        if not isinstance(gate, Gate) or not gate.baseInputs <= count <= gate.maxInputs:
+            return False
+        empty = [pin for pin in range(gate.inputCount) if not self.WiresInto(gate, pin)]
+        if gate.inputCount - count > len(empty):
+            return False
+        while gate.inputCount < count:
+            gate.inputCount += 1
+        while gate.inputCount > count:
             empty = [pin for pin in range(gate.inputCount) if not self.WiresInto(gate, pin)]
             if not empty:
-                return
+                return False
             for wire in self.wires:
                 if wire.sink is gate and wire.pin > empty[-1]:
                     wire.pin -= 1
             gate.inputCount -= 1
-            self.version += 1
+        self.version += 1
+        return True
 
     def RemoveWire(self, wire):
         if wire in self.wires:
             self.wires.remove(wire)
-        if isinstance(wire.sink, Gate):
-            self.DropEmptyInputs(wire.sink)
         # drop bend points no other wire still uses
         used = {node for other in self.wires for node in other.nodes}
         self.nodes = [node for node in self.nodes if node in used]
@@ -349,6 +359,7 @@ class Circuit:
 #   0 NOT input, 1 gate output, 2 lower gate input, 3 upper gate input,
 #   4 switch, 5 light, 6 clock, and (new) 10 + n for input n of a gate
 #   with more than two inputs, which the original program doesn't know.
+# (New) a gate's record ends with its number of inputs.
 # The original program allowed several wires on one gate input and OR'd
 # them; loading gives each of those wires an input of its own.
 
@@ -370,8 +381,14 @@ def PinFromAnchor(anchor):
         return anchor - EXTRA_INPUT_ANCHOR
     return 1 if anchor == 2 else 0
 
-def SpreadInputs(circuit, gate):
-    """Give each wire into a gate an input of its own, as far as it can."""
+def SpreadInputs(circuit, gate, savedCount=None):
+    """Set a loaded gate's number of inputs, giving each wire into it an
+    input of its own as far as it can (old files could stack them)."""
+    count = min(max(savedCount or gate.baseInputs, gate.baseInputs), gate.maxInputs)
+    pins = [circuit.WiresInto(gate, pin) for pin in range(gate.maxInputs + 1)]
+    if all(len(wires) <= 1 for wires in pins) and not any(pins[count:]):
+        gate.inputCount = count
+        return
     pins = [circuit.WiresInto(gate, pin) for pin in range(max(gate.inputCount, 1 + max(
         (wire.pin for wire in circuit.wires if wire.sink is gate), default=0)))]
     newPins = []
@@ -398,6 +415,8 @@ def ToSaveData(circuit):
         data = [None, pygame.Rect(part.rect), part.kind, [], on, part.id]
         if part.kind == 'CLOCK':
             data += [part.halfPeriod, None]
+        elif part.kind in GATE_TYPES:
+            data.append(part.inputCount)
         return data
 
     gates = [PartData(part) for part in circuit.parts if part.kind in GATE_TYPES]
@@ -421,8 +440,11 @@ def ToSaveData(circuit):
 def FromSaveData(data):
     gates, wires, switches, lights, clocks, nodes = data
     circuit = Circuit()
+    savedCounts = {}
     for item in gates:
-        circuit.parts.append(Gate(item[2], item[5], item[1]))
+        gate = Gate(item[2], item[5], item[1])
+        savedCounts[gate] = item[6] if len(item) > 6 else None
+        circuit.parts.append(gate)
     for item in switches:
         circuit.parts.append(Switch(item[5], item[1], bool(item[4])))
     for item in lights:
@@ -446,7 +468,7 @@ def FromSaveData(data):
                                   [nodesById[nodeId] for nodeId in item[5]]))
     for part in circuit.parts:
         if isinstance(part, Gate):
-            SpreadInputs(circuit, part)
+            SpreadInputs(circuit, part, savedCounts[part])
     # drop bend points no wire uses
     used = {node for wire in circuit.wires for node in wire.nodes}
     circuit.nodes = [node for node in circuit.nodes if node in used]

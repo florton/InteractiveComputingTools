@@ -33,6 +33,7 @@ class Simulator:
         self.order = itertools.count()
         self.value = {}       # part -> its output value (a light: what it shows)
         self.heading = {}     # gate -> the value it will have once pending changes land
+        self.clockRun = {}    # clock -> which run of flips is current (changing speed starts a new one)
         self.version = None
         self.recording = False
         self.samples = []     # [time, [(label, value), ...], [switches, lights, clocks]]
@@ -52,13 +53,14 @@ class Simulator:
             if part not in live:
                 del self.value[part]
                 self.heading.pop(part, None)
+                self.clockRun.pop(part, None)
         for part in self.circuit.parts:
             if part not in self.value:
                 if isinstance(part, Switch):
                     self.value[part] = part.on
                 elif isinstance(part, Clock):
                     self.value[part] = False
-                    self.Schedule(self.now + part.halfPeriod, FLIP, part)
+                    self.StartClock(part, self.now)
                 else:
                     self.value[part] = X
 
@@ -90,6 +92,18 @@ class Simulator:
 
     def Schedule(self, time, action, part, value=None):
         heapq.heappush(self.queue, (time, next(self.order), action, part, value))
+
+    def StartClock(self, clock, time):
+        run = self.clockRun.get(clock, 0) + 1
+        self.clockRun[clock] = run
+        self.Schedule(time + clock.halfPeriod, FLIP, clock, run)
+
+    def SetClockSpeed(self, clock, halfPeriod, time):
+        """Change how fast a clock flips; the next flip is one new half
+        period from now."""
+        clock.halfPeriod = halfPeriod
+        if clock in self.value:
+            self.StartClock(clock, max(time, self.now))
 
     def SetSwitch(self, switch, on, time):
         switch.on = on
@@ -127,8 +141,10 @@ class Simulator:
                 if part not in self.value:
                     continue  # deleted since
                 if action == FLIP:
+                    if value != self.clockRun.get(part):
+                        continue  # from before a speed change
+                    self.Schedule(time + part.halfPeriod, FLIP, part, value)
                     value = not self.value[part]
-                    self.Schedule(time + part.halfPeriod, FLIP, part)
                 if self.value[part] != value:
                     self.value[part] = value
                     self.changes += 1
@@ -158,6 +174,7 @@ class Simulator:
                 self.samples.append([time, observed, self.Counts()])
 
     def StartRecording(self):
+        self.Sync()
         self.recording = True
         self.samples = [[self.now, self.Observed(), self.Counts()]]
 

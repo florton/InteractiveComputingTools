@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web",
+      "runtimeExecutable": "C:/Users/17207/InteractiveComputingTools/.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "pygbag", "--ume_block", "0", "C:/Users/17207/InteractiveComputingTools/InteractiveLogic"],
+      "port": 8000
+    }
+  ]
+}
