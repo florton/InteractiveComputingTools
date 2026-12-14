@@ -10,6 +10,8 @@ def Nor(first, second=False, *args):
 def Nand(first, second=False, *args):
     return not And(first, second, *args)
 
+# With 3+ inputs this is "exactly one input on" (Logisim's default),
+# not odd parity.
 def Xor(first, second=False, *args):
     inputs = list(args)+[first]+[second]
     return(inputs.count(True) == 1)
@@ -17,70 +19,65 @@ def Xor(first, second=False, *args):
 def Xnor(first, second=False, *args):
     return not Xor(first, second, *args)
 
-def CheckLoop(line,pathList,loadedLines,internalLoop):
-    if internalLoop:
-        return pathList.count(line[3]) > 1
-    elif pathList.count(line[3]) > 1:
-        result = Evaluate(line,[],loadedLines,[True,True,True])
-        return False if type(result)is bool else result == line[3]
+GATE_FUNCTIONS = {
+    'NOT': Nor,
+    'AND': And,
+    'OR': Or,
+    'NOR': Nor,
+    'NAND': Nand,
+    'XOR': Xor,
+    'XNOR': Xnor,
+}
 
-def BuildTree(component,loadedLines):
-    return Evaluate(component,[],loadedLines,[True,False,True])
+def Sources(component):
+    # A line reads the component at its start; everything else reads the
+    # lines connected to its inputs
+    if component[2] == 'LINE':
+        return [component[0][1]]
+    return component[3]
 
-# Options [breakOnLoop,returnNoneOnLoop ,checkFullTree]
-def Evaluate(component,pathList=[],loadedLines=[],options=[False,False,False]):
+def Apply(name, inputs):
+    # Turn the values feeding a component into its output value
+    inputs = [bool(value) for value in inputs] or [False]
+    if name in ('LINE', 'LIGHT'):
+        return any(inputs)
+    return GATE_FUNCTIONS[name](*inputs)
+
+# One simulation step: a component's new value from its sources' current values.
+# Used by the live simulation, which takes one step per gate (unit delay),
+# so feedback circuits such as latches and flip-flops work.
+def Evaluate(component):
     if not component:
         return False
-    name = component[2]
-
-    if name == "LINE":
-        connections = [component[0][1]]
-        #Check For Loop
-        if(options[2]):
-            pathList.append(component[3])
-            if CheckLoop(component,pathList,loadedLines,options[1]):
-                if options[0]:
-                    return component[3] if options[1] else None
-                currentVal = next((line for line in loadedLines if line[3] == component[3]), None)[4]
-                return currentVal
-    else:
-        connections = component[3]
-    paths = []
-
-    if(options[2]):
-        for path in connections:
-            result = Evaluate(path,pathList,loadedLines,options)
-            if type(result) is not bool:
-                return result
-            paths.append(result)
-    else:
-        for path in connections:
-            try:
-                paths.append(path[4])
-            except:
-                break
-    if not paths:
-        paths = [False]
-
-    if name == 'LINE':
-        return any(paths)
-    elif name == 'SWITCH':
+    if component[2] in ('SWITCH', 'CLOCK'):
         return component[4]
-    elif name == 'LIGHT':
-        return any(paths)
-    elif name == 'NOT':
-        return Nor(*paths)
-    elif name == 'AND':
-        return And(*paths)
-    elif name == 'OR':
-        return Or(*paths)
-    elif name == 'NOR':
-        return Nor(*paths)
-    elif name == 'NAND':
-        return Nand(*paths)
-    elif name == 'XOR':
-        return Xor(*paths)
-    elif name == 'XNOR':
-        return Xnor(*paths)
-    elif name == 'CLOCK':
+    return Apply(component[2], [bool(source and source[4]) for source in Sources(component)])
+
+class LoopError(Exception):
+    pass
+
+# Settle a component from the switches alone (used for truth tables).
+# Raises LoopError if a feedback loop feeds it, since its value would then
+# depend on history and not just on the switches.
+def Settle(component, memo, onPath):
+    if not component:
+        return False
+    if component[2] in ('SWITCH', 'CLOCK'):
         return component[4]
+    key = id(component)
+    if key in memo:
+        return memo[key]
+    if key in onPath:
+        raise LoopError()
+    onPath.add(key)
+    values = [Settle(source, memo, onPath) for source in Sources(component)]
+    onPath.discard(key)
+    memo[key] = Apply(component[2], values)
+    return memo[key]
+
+# Returns the settled value of `component`, or None if a feedback loop feeds it
+def BuildTree(component, loadedLines=None):
+    try:
+        return Settle(component, {}, set())
+    except LoopError:
+        return None

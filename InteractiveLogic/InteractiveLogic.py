@@ -1,16 +1,11 @@
-import sys, pygame, math, os
+import os
+os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
+import sys, pygame, math, time
+import multiprocessing
 from pygame.locals import *
-import pygame.gfxdraw
 from gates import Evaluate
-from generator import GenerateTruthTable, TruthTableError, GenerateTimingDiagram
-from datetime import datetime
+from generator import GenerateTruthTable, TruthTableError, GenerateTimingDiagram, TimingSample, AssetPath
 from saveload import SaveGame, LoadGame
-
-#Extra code for PyInstaller building
-if getattr(sys, 'frozen', False):
-    application_path = sys._MEIPASS
-else:
-    application_path = os.path.dirname(os.path.abspath(__file__))
 
 # A gate is a list [image, rect, gate_name_string, [connections_on_input_anchors], on/off, id]
 def makeGate(name):
@@ -36,13 +31,13 @@ def makeLight():
     id = 0 if not loadedLights else loadedLights[-1][5]+1
     return([light,lightRect,"LIGHT",[],False,id])
 
-# A clock is a list [image, rect, "CLOCK", [dummy_array], on/off, id, freq, deadClickTimestamp]
+# A clock is a list [image, rect, "CLOCK", [dummy_array], on/off, id, seconds_between_flips, last_flip_time]
 def makeClock():
     clockRect = clockComponent.get_rect()
     clockRect.center = mouseX,mouseY
     freq = 1
     id = 0 if not loadedClocks else loadedClocks[-1][5]+1
-    return([clockComponent, clockRect, "CLOCK", [], False, id, freq, datetime.utcnow()])
+    return([clockComponent, clockRect, "CLOCK", [], False, id, freq, time.monotonic()])
 
 # A node is a list [image, rect, "NODE", [dummy_array], on/off, id, count]
 def makeNode():
@@ -135,20 +130,49 @@ def makeLine(mouseX,mouseY,target,drawingLine):
         return 3
     return 2
 
-def Delete(object):
-    for line in loadedLines[:]:
-        if line[0][1] == object or line[1][1] == object:
-            DeleteLine(line)
+# Components are plain lists, so `in` and `remove` would compare them by
+# value (deeply, through their connections). These go by identity instead.
+def Contains(items, obj):
+    return any(item is obj for item in items)
+
+def RemoveItem(items, obj):
+    for index, item in enumerate(items):
+        if item is obj:
+            del items[index]
+            return True
+    return False
+
+# The cursor is only a hint; some displays can't change it
+def SetCursor(cursor):
     try:
-        loadedGates.remove(object)
-    except:
-        try:
-            loadedSwitches.remove(object)
-        except:
-            try:
-                loadedLights.remove(object)
-            except:
-                loadedClocks.remove(object)
+        pygame.mouse.set_cursor(*cursor)
+    except pygame.error:
+        pass
+
+def IsUnfinished(line):
+    return line[0][1] is None or line[1][1] is None
+
+# Remove the line that is being drawn, with any nodes made for it
+def CancelLine():
+    global drawingLine
+    if drawingLine == 2 and loadedLines and IsUnfinished(loadedLines[-1]):
+        DeleteLine(loadedLines[-1])
+    SetCursor(pygame.cursors.arrow)
+    drawingLine = False
+
+def Delete(object):
+    if object[2] == 'NODE':
+        #deleting a node deletes every line that runs through it
+        for line in loadedLines[:]:
+            if Contains(line[5], object):
+                DeleteLine(line)
+        return
+    for line in loadedLines[:]:
+        if line[0][1] is object or line[1][1] is object:
+            DeleteLine(line)
+    for components in (loadedGates, loadedSwitches, loadedLights, loadedClocks):
+        if RemoveItem(components, object):
+            return
 
 def Distance(a,b):
     return math.sqrt((a[0] - b[0])**2 + (a[1] - b[1])**2)
@@ -157,22 +181,17 @@ def IsBetween(startPoint,endPoint,newPoint):
     return Distance(startPoint,newPoint) + Distance(newPoint,endPoint) - Distance(startPoint,endPoint) < 1
 
 def DeleteLine(line):
+    if not RemoveItem(loadedLines, line):
+        return
+    #only the component at a line's end keeps a reference to the line
     target = line[1][1]
-    target2 = line[0][1]
-    try:
-        target[3].remove(line)
-    except:
-        pass
-    try:
-        target2[3].remove(target)
-    except:
-        pass
+    if target:
+        RemoveItem(target[3], line)
     for node in line[5]:
-        if node[6] is 1:
-            loadedNodes.remove(node)
+        if node[6] == 1:
+            RemoveItem(loadedNodes, node)
         else:
             node[6] -= 1
-    loadedLines.remove(line)
     UpdateLogic()
 
 def TurnLight(light, bool):
@@ -183,9 +202,32 @@ def TurnLight(light, bool):
         light[0] = lightOff
         light[4] = False
 
+def CloseTimingWindow():
+    global timingProcess, timingPipe
+    if timingPipe:
+        timingPipe.close()
+    timingProcess = None
+    timingPipe = None
+
+def CloseChildWindows():
+    global childProcesses
+    for process in childProcesses:
+        process.terminate()
+    childProcesses = []
+    CloseTimingWindow()
+
+def SendTimingSample():
+    if not timingPipe:
+        return
+    try:
+        timingPipe.send(TimingSample(loadedSwitches,loadedClocks,loadedLights))
+    except (OSError, EOFError):
+        #the timing window was closed
+        CloseTimingWindow()
+
 def Click(clickCoords):
-    global timingPipe,loadedGates,loadedLines,loadedSwitches,loadedLights
-    global loadedClocks, loadedNodes, drawingLine
+    global loadedGates,loadedLines,loadedSwitches,loadedLights
+    global loadedClocks, loadedNodes, drawingLine, timingProcess, timingPipe
     if not drawingLine:
         #Flip switch if clicked on
         for switch in loadedSwitches:
@@ -200,7 +242,10 @@ def Click(clickCoords):
 
         #Save current circuit to file
         if saveButtonRect.collidepoint(mouseX,mouseY):
-            SaveGame(loadedGates,loadedLines,loadedSwitches,loadedLights,loadedClocks,loadedNodes)
+            try:
+                SaveGame(loadedGates,loadedLines,loadedSwitches,loadedLights,loadedClocks,loadedNodes)
+            except Exception as error:
+                childProcesses.append(TruthTableError("Could not save: %s" % error))
 
         #Load previous circuit from file
         if loadButtonrect.collidepoint(mouseX,mouseY):
@@ -214,16 +259,13 @@ def Click(clickCoords):
                     loadedClocks = result[4]
                     loadedNodes = result[5]
 
-                    for process in childProcesses:
-                        process.terminate()
-                    timingPipe = None
-            except:
+                    CloseChildWindows()
+            except Exception:
                 childProcesses.append(TruthTableError("Save data could not be loaded, may be corrupted"))
 
         #Generate Truth Table & show in new window
         if truthTableButtonRect.collidepoint(mouseX,mouseY):
-            for process in childProcesses:
-                process.terminate()
+            CloseChildWindows()
             if(loadedLights and loadedSwitches):
                 if(loadedClocks):
                     childProcesses.append(TruthTableError("Cannot generate accurate truth table with a clock"))
@@ -233,13 +275,10 @@ def Click(clickCoords):
                 childProcesses.append(TruthTableError("Please add at least one input and one output"))
         #Generate Timing Diagram & show in new window
         if timingButtonRect.collidepoint(mouseX,mouseY):
-            for process in childProcesses:
-                process.terminate()
-            result = GenerateTimingDiagram()
-            childProcesses.append(result[0])
-
-            timingPipe = result[1]
-            timingPipe.send([loadedSwitches,loadedClocks,loadedLights,datetime.utcnow()])
+            CloseChildWindows()
+            timingProcess, timingPipe = GenerateTimingDiagram()
+            childProcesses.append(timingProcess)
+            SendTimingSample()
 
 def PositionLines():
     for line in loadedLines:
@@ -271,7 +310,7 @@ def PositionLines():
         line[1][2] = newCoords[1]
 
 def UpdateLogic():
-    #Run Logic Simulation
+    #Run Logic Simulation (one gate delay per call)
     currentInputsOutputs = {}
     for component in loadedGates+loadedLines+loadedClocks+loadedSwitches+loadedLights:
         component[4] = Evaluate(component)
@@ -280,14 +319,14 @@ def UpdateLogic():
     for light in loadedLights:
         TurnLight(light, light[4])
 
-    if childProcesses and timingPipe and previousInputsOutputs != currentInputsOutputs:
-        timingPipe.send([loadedSwitches,loadedClocks,loadedLights,datetime.utcnow()])
+    if timingPipe and previousInputsOutputs != currentInputsOutputs:
+        SendTimingSample()
     return currentInputsOutputs
 
 def UpdateClocks():
-    newTime = datetime.utcnow()
+    newTime = time.monotonic()
     for clock in loadedClocks:
-        deltaTime = (newTime-clock[7]).total_seconds()
+        deltaTime = newTime-clock[7]
         if deltaTime >= clock[6]:
             clock[4] = not clock[4]
             clock[7] = newTime
@@ -308,7 +347,7 @@ def Main():
 
     global font, black
 
-    font=pygame.font.Font(os.path.join(application_path, "gatePics/freesansbold.ttf"), 20)
+    font=pygame.font.Font(AssetPath("freesansbold.ttf"), 20)
     white = 255, 255, 255
     black = 0,0,0
     red = 255,0,0
@@ -320,7 +359,7 @@ def Main():
     clickCoords = 0,0
     clickOffset = 0,0
     mouseX,mouseY = 0,0
-    mouseKey = 0
+    mouseKey = (0,0,0)
 
     global loadedGates,loadedLights,loadedLines,loadedSwitches,loadedClocks
     global loadedNodes,previousInputsOutputs
@@ -333,28 +372,30 @@ def Main():
     loadedNodes = []
 
     previousInputsOutputs = {}
-    deadClickTimestamp = datetime.min
+    #time of the last mouse release, for spotting double clicks
+    deadClickTimestamp = -math.inf
 
-    global childProcesses, timingPipe
+    global childProcesses, timingProcess, timingPipe
 
     childProcesses = []
+    timingProcess = None
     timingPipe = None
 
     global gateNames, gatePics, draggingObject, drawingLine
 
     gateNames = ['AND','OR','NOT','NOR','NAND','XOR','XNOR']
-    gatePics = [pygame.image.load(os.path.join(application_path, "gatePics\\" + name + ".png")) for name in gateNames]
+    gatePics = [pygame.image.load(AssetPath(name + ".png")) for name in gateNames]
     draggingObject = None
     drawingLine = False
 
     global switchOn,switchOff, lightOn, lightOff, clockComponent, nodePic
 
-    switchOn = pygame.image.load(os.path.join(application_path, "gatePics\SWITCHON.png"))
-    switchOff = pygame.image.load(os.path.join(application_path, "gatePics\SWITCHOFF.png"))
-    lightOff = pygame.image.load(os.path.join(application_path, "gatePics\LIGHTOFF.png"))
-    lightOn = pygame.image.load(os.path.join(application_path, "gatePics\LIGHTON.png"))
-    clockComponent = pygame.image.load(os.path.join(application_path, "gatePics\CLOCK.png"))
-    nodePic = pygame.image.load(os.path.join(application_path, "gatePics\NODE.png"))
+    switchOn = pygame.image.load(AssetPath("SWITCHON.png"))
+    switchOff = pygame.image.load(AssetPath("SWITCHOFF.png"))
+    lightOff = pygame.image.load(AssetPath("LIGHTOFF.png"))
+    lightOn = pygame.image.load(AssetPath("LIGHTON.png"))
+    clockComponent = pygame.image.load(AssetPath("CLOCK.png"))
+    nodePic = pygame.image.load(AssetPath("NODE.png"))
 
     global gateSelect, gateSelectRect , lineButton , lineButtonRect
     global switchButton, switchButtonRect , lightButton, lightButtonRect
@@ -362,55 +403,55 @@ def Main():
     global timingButton, timingButtonRect, truthTableButton, truthTableButtonRect
     global saveButton, saveButtonRect, loadButton, loadButtonrect
 
-    gateSelect = pygame.image.load(os.path.join(application_path, "gatePics\GATES.png"))
+    gateSelect = pygame.image.load(AssetPath("GATES.png"))
     gateSelectRect = gateSelect.get_rect()
 
-    lineButton = pygame.image.load(os.path.join(application_path, "gatePics\LINE.png"))
+    lineButton = pygame.image.load(AssetPath("LINE.png"))
     lineButtonRect = lineButton.get_rect()
 
-    switchButton = pygame.image.load(os.path.join(application_path, "gatePics\SWITCHBUTTON.png"))
+    switchButton = pygame.image.load(AssetPath("SWITCHBUTTON.png"))
     switchButtonRect = switchButton.get_rect()
 
-    lightButton = pygame.image.load(os.path.join(application_path, "gatePics\LIGHTBUTTON.png"))
+    lightButton = pygame.image.load(AssetPath("LIGHTBUTTON.png"))
     lightButtonRect = lightButton.get_rect()
 
-    clockButton = pygame.image.load(os.path.join(application_path, "gatePics\CLOCKBUTTON.png"))
+    clockButton = pygame.image.load(AssetPath("CLOCKBUTTON.png"))
     clockButtonRect = clockButton.get_rect()
 
-    truthTableButton = pygame.image.load(os.path.join(application_path, "gatePics\TRUTHTABLEBUTTON.png"))
+    truthTableButton = pygame.image.load(AssetPath("TRUTHTABLEBUTTON.png"))
     truthTableButtonRect = truthTableButton.get_rect()
 
-    timingButton = pygame.image.load(os.path.join(application_path, "gatePics\TIMINGBUTTON.png"))
+    timingButton = pygame.image.load(AssetPath("TIMINGBUTTON.png"))
     timingButtonRect = timingButton.get_rect()
 
-    saveButton = pygame.image.load(os.path.join(application_path, "gatePics\SAVEBUTTON.png"))
+    saveButton = pygame.image.load(AssetPath("SAVEBUTTON.png"))
     saveButtonRect = saveButton.get_rect()
 
-    loadButton = pygame.image.load(os.path.join(application_path, "gatePics\LOADBUTTON.png"))
+    loadButton = pygame.image.load(AssetPath("LOADBUTTON.png"))
     loadButtonrect = loadButton.get_rect()
 
 
     #Main Loop
     while True:
         width,height = size
-        gateSelectRect.midtop = (width/2,0)
+        gateSelectRect.midtop = (width//2,0)
 
-        saveButtonRect.midleft = (0, height/2 -260)
-        loadButtonrect.midleft = (0, height/2 -200)
+        saveButtonRect.midleft = (0, height//2 -260)
+        loadButtonrect.midleft = (0, height//2 -200)
 
-        lineButtonRect.midleft = (0, height/2 -120)
-        switchButtonRect.midleft = (0, height/2 - 60)
-        clockButtonRect.midleft = (0, height/2)
-        lightButtonRect.midleft = (0, height/2 +60)
+        lineButtonRect.midleft = (0, height//2 -120)
+        switchButtonRect.midleft = (0, height//2 - 60)
+        clockButtonRect.midleft = (0, height//2)
+        lightButtonRect.midleft = (0, height//2 +60)
 
-        truthTableButtonRect.midleft = (0, height/2 +140)
-        timingButtonRect.midleft = (0, height/2 +200)
+        truthTableButtonRect.midleft = (0, height//2 +140)
+        timingButtonRect.midleft = (0, height//2 +200)
 
         #Get Input Events
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                for process in childProcesses:
-                    process.terminate()
+                CloseChildWindows()
+                pygame.quit()
                 sys.exit()
             if event.type == pygame.VIDEORESIZE:
                 size = event.size
@@ -428,9 +469,10 @@ def Main():
                 if(event.button <4):
                     tempbuttons[event.button-1] = 0
                     mouseKey = tuple(tempbuttons)
-                if(Distance(clickCoords, event.pos)<10):
+                #only a left click presses buttons and flips switches
+                if event.button == 1 and Distance(clickCoords, event.pos)<10:
                     Click(clickCoords)
-                deadClickTimestamp = datetime.utcnow()
+                deadClickTimestamp = time.monotonic()
             if event.type == pygame.MOUSEMOTION:
                 mouseX,mouseY = event.pos
                 mouseKey = event.buttons
@@ -447,16 +489,16 @@ def Main():
                     else:
                         clickOffset = mouseX-target[1].left , mouseY-target[1].top
                         draggingObject = target
-                    deadClickTimestamp = datetime.min
+                    deadClickTimestamp = -math.inf
             #Create nodes on double click if drawing a line
             if drawingLine == 2:
-                if (datetime.utcnow()-deadClickTimestamp).total_seconds() < 0.2:
+                if time.monotonic()-deadClickTimestamp < 0.2:
                     loadedNodes.append(makeNode())
                     if loadedLines[-1][0][0] is None:
                         loadedLines[-1][5] = [loadedNodes[-1]] + loadedLines[-1][5]
                     else:
                         loadedLines[-1][5].append(loadedNodes[-1])
-                    deadClickTimestamp = datetime.min
+                    deadClickTimestamp = -math.inf
 
         #Delete objects released over menu icons
         if mouseKey[0] == 0 and draggingObject:
@@ -468,19 +510,17 @@ def Main():
         #Hold Right Click
         if mouseKey[2] == 1:
             #Delete any partially drawn line and stop drawing new lines
-            if drawingLine == 1 or drawingLine == 2:
-                if loadedLines and not loadedLines[-1][1]:
-                    loadedLines.pop()
-                pygame.mouse.set_cursor(*pygame.cursors.arrow)
-                drawingLine = False
+            if drawingLine:
+                CancelLine()
                 continue
             #Delete existing line
-            for line in loadedLines:
+            for line in loadedLines[:]:
                 points = [line[0][2]]+[y[1].center for y in line[5]]+[line[1][2]]
                 segments = [[points[x], points[x+1]] for x in range(len(points)-1)]
                 for seg in segments:
                     if IsBetween(seg[0],seg[1],(mouseX,mouseY)):
                         DeleteLine(line)
+                        break
             #Delete gate, light, or switch
             for object in loadedGates+loadedLights+loadedSwitches+loadedClocks:
                 if object[1].collidepoint(mouseX,mouseY):
@@ -491,15 +531,15 @@ def Main():
             #Spawn new gates
             if gateSelectRect.collidepoint(mouseX,mouseY):
                 select = (mouseX-gateSelectRect.left)/(gateSelectRect.width/7)
-                select = int(math.floor(select))
+                select = min(int(math.floor(select)), len(gateNames)-1)
                 newGate = makeGate(gateNames[select])
-                clickOffset = newGate[1].width/2,newGate[1].height/2
+                clickOffset = newGate[1].width//2,newGate[1].height//2
                 loadedGates.append(newGate)
                 draggingObject = newGate
             #Spawn lines between components
             if lineButtonRect.collidepoint(mouseX,mouseY):
                 drawingLine = 1
-                pygame.mouse.set_cursor(*pygame.cursors.diamond)
+                SetCursor(pygame.cursors.diamond)
             #Spawn switches
             if switchButtonRect.collidepoint(mouseX,mouseY):
                 loadedSwitches.append(makeSwitch())
@@ -538,9 +578,6 @@ def Main():
                 start = end
             end = line[1][2]
             pygame.draw.line(screen, color, start, end, 6)
-            #pygame.gfxdraw.line(screen, start[0], start[1], line[1][2][0], line[1][2][1], color)
-            #pygame.draw.polygon(screen, color, [start, line[1][2]], 6)
-            #pygame.draw.aaline(screen, color, line[0][2], line[1][2])
         #Draw Nodes
         for node in loadedNodes:
             screen.blit(node[0], node[1])
@@ -558,10 +595,10 @@ def Main():
         if loadedClocks:
             UpdateClocks()
 
-        for process in childProcesses:
-            if not process.is_alive():
-                childProcesses.remove(process)
-                timingPipe = None
+        #Forget pop-out windows that have been closed
+        childProcesses = [process for process in childProcesses if process.is_alive()]
+        if timingProcess and not timingProcess.is_alive():
+            CloseTimingWindow()
 
         #Update Screen
         previousInputsOutputs = UpdateLogic()
@@ -569,4 +606,6 @@ def Main():
         pygame.time.wait(1)
 
 if __name__ == '__main__':
+    # Needed for pop-out windows in a PyInstaller .exe, harmless otherwise
+    multiprocessing.freeze_support()
     Main()

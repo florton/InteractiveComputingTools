@@ -15,10 +15,21 @@ Currently there are no builds for OSX, Win32, or Linux.
 
 
 ### Steps for installation from source code:
-1. Install Python 2.7 https://www.python.org/downloads/release/python-2713/
-2. Install Pygame http://www.pygame.org/download.shtml
-3. Download InteractiveLogicBeta1_1SourceCode.zip
-4. Unzip and run `python InteractiveLogic.py`
+The source in the `InteractiveLogic` folder runs on Python 3 with pygame 2 (tested with Python 3.12 and pygame 2.6 on Windows; written to work the same on Linux and macOS).
+(The old `...SourceCode.zip` files are the original Python 2.7 versions.)
+
+1. Install Python 3 https://www.python.org/downloads/
+2. From the repository folder, create a virtual environment and install pygame:
+   ```
+   python -m venv .venv
+   .venv\Scripts\python -m pip install -r InteractiveLogic\requirements.txt
+   ```
+   (on Linux/macOS use `.venv/bin/python` and `/` instead of `\`)
+3. Run `Interactive_Logic.bat` in the `InteractiveLogic` folder, or `python InteractiveLogic.py` from inside it
+
+To run the tests (headless, no windows appear): `python -m unittest discover tests` from the `InteractiveLogic` folder.
+
+Circuits saved by the old Python 2 version still load.
 
 ### Buttons / Layout
 
@@ -38,8 +49,8 @@ Currently there are no builds for OSX, Win32, or Linux.
 ![FlipFlopTG](./Readme_Images/flipflopTG.png)
 
 ## Known Issues
-- Dragging either window will disrupt clock output on timing diagrams
-- Pausing timing diagram will not stop clock cycling
+- On Windows, dragging the main window pauses the simulation while it is held (clocks stop); the timing diagram shows that pause as it happened
+- Pausing the timing diagram freezes the view only; recording carries on, and un-pausing jumps back to the present
 - Program resolution is not designed for monitors smaller than 1920x1080 
 
 Please send me a message if you find additional bugs :)
